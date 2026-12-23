@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working in this repository.
 
 ## Commands
 
@@ -22,8 +22,8 @@ either backend: `--list-cameras` and camera capture both work through the keygua
 with the screen off, and `am start-foreground-service` leaves a locked phone locked
 too. Never wake or unlock it from code — waking a locked phone starts face unlock,
 which opens a camera of its own and pushes the device over the system-wide
-open-camera limit, so scrcpy's own open is rejected. That is what
-`StreamRunner.prepPhone()` used to do, and it turned every restart into a restart loop.
+open-camera limit, so scrcpy's own open is rejected and every restart re-arms the
+failure.
 
 ## Architecture
 
@@ -32,14 +32,15 @@ Intrinsic elements are `<box>`, `<text>`, `<span>`, `<select>`, `<scrollbox>` �
 There is no test framework beyond `bun:test`; UI tests use `@opentui/react/test-utils`
 `testRender` + `mockInput`.
 
-`src/app.tsx` owns the two-screen state machine (`setup` → `dashboard`) and is the only
+`src/app.tsx` owns the screen state machine (`setup` → `dashboard`; `--start` enters at
+`starting` instead) and is the only
 place `StreamRunner` is constructed. The runner lives in a ref, not state, because it
 mutates its own `state`/`startedAt`; a `bump` counter forces the re-render instead.
 
 ### Everything is a subprocess
 
-No library talks to the phone — `scrcpy`, `adb` and `v4l2-ctl` are spawned with
-`Bun.spawn` and their stdout/stderr parsed. Each module splits a **pure parser** from
+No library talks to the phone — `scrcpy`, `adb`, `v4l2-ctl` and `ffmpeg` are spawned
+with `Bun.spawn` and their stdout/stderr parsed. Each module splits a **pure parser** from
 its **spawn wrapper**, and that split is the entire testing seam:
 
 | pure | spawner | file |
@@ -53,10 +54,9 @@ its **spawn wrapper**, and that split is the entire testing seam:
 
 Parsers are tested against text fixtures in `tests/fixtures/`. **Every fixture is a
 verbatim capture from the real tool** — `scrcpy … > tests/fixtures/x.txt 2>&1`, never text
-transcribed from a doc or a plan. The camera fixture was hand-written from the design plan
-using an `fps={…}` syntax no scrcpy has ever printed, so `parseCameras` matched the fixture
-and zero real phones, and the suite stayed green through every release. A parser fixture
-that was never captured tests only itself. `StreamRunner` takes a
+transcribed from a doc or a plan. A hand-written fixture tests the parser only against
+itself: it can use a syntax the tool never prints, and the suite stays green while the
+parser matches zero real phones. `StreamRunner` takes a
 `scrcpyPath` option so tests inject shell-script fakes (`fake-scrcpy.sh`, or one
 written to a tmpdir). Keep new shell-outs to this shape: parse
 function first, spawn wrapper around it.
@@ -75,8 +75,9 @@ the warnings and the `r` key. Do not add a second error box.
 
 Two rules bind every `fix` line, both because the user pastes it into a shell:
 
-- **76 columns.** The doctor indents fix lines by two inside a bordered, padded
-  box, so anything longer wraps at 80 and the paste is a broken command.
+- **74 columns.** The doctor indents fix lines by two inside a bordered, padded
+  box, so anything longer wraps at 80 and the paste is a broken command. The RPM
+  Fusion URL is the one exemption.
 - **Shell-valid.** `c` copies `fixScript()` — the failing checks, details as
   comments — to the clipboard, so a prose line must carry its own `#`. Without
   it the paste tries to run "plug the phone in over USB". `tests/doctor.test.ts`
@@ -84,16 +85,16 @@ Two rules bind every `fix` line, both because the user pastes it into a shell:
 
 `Bun.spawn` throws **synchronously** when the executable is missing, so a new
 spawn wrapper wants its try around the spawn itself, not just around the await —
-that is what `probe.ts` and `devices.ts` do. `runner.ts` and `preview.ts` still
-spawn bare; both are only reachable once something else has proved the binary is
-there (a `block` check, `Bun.which`), so keep that guarantee if you move them.
+that is what `probe.ts`, `devices.ts` and `runner.ts` do. `preview.ts` spawns bare; it
+is only reachable once `Bun.which` has proved the binary is there, so keep that
+guarantee if you move it.
 
 scrcpy's camera flags arrive release by release, and an unrecognized option makes scrcpy
 exit *before* it opens the camera — which `StreamRunner` can only read as a dead stream and
 retry until it gives up. `parseScrcpyFlags` reads the long options out of `scrcpy --help`,
 and `buildArgs(config, flags)` drops the ones in `OPTIONAL_FLAGS` that this build lacks.
-`--camera-torch` and `--camera-zoom` are documented on upstream master and ship in no
-released scrcpy (3.3.4 included), so both are gated today. Everything outside
+`--camera-torch` and `--camera-zoom` arrived in scrcpy 4.0, above the 3.0 floor, so both
+are gated. Everything outside
 `OPTIONAL_FLAGS` is emitted unconditionally, so a mis-parsed help text can never strip the
 stream's essentials. Add a flag to that list only when scrcpy grew it after 3.0.
 
@@ -107,10 +108,8 @@ scrcpy/adb call is serial-scoped so a USB and a wireless device can be attached 
 it was written for. Below `MIN_SDK` (31) `StreamRunner` preps the phone over adb
 instead of spawning scrcpy: `prepPhone()` forwards a port, starts `CamService` with
 `am start-foreground-service`, and polls `/proc/net/unix` for its socket before
-`ffmpeg` pipes the H.264 into the sink. The APK's capabilities are the
-`COMPANION_CAM` constant rather than a probe result — probing is the very thing
-that fails on these phones, and the APK has no control channel to honour the answer
-anyway. The `-r 30` before `-i` in `ffmpegArgs` is load-bearing: Annex-B carries no
+`ffmpeg` pipes the H.264 into the sink. The `-r <fps>` before `-i` in `ffmpegArgs` is
+load-bearing: Annex-B carries no
 timestamps, so without it ffmpeg guesses the input rate and drops most frames
 converting down.
 
@@ -134,7 +133,7 @@ stream rate) honest; the fallback keeps fps locked to its single stop for the sa
 reason. Sensor orientation pre-selects the rotate option via `suggestedRotation()`,
 applied only when the camera changes — never over a user's pick.
 
-Size, bitrate, zoom, focus, torch and camera ride the start intent
+Size, fps, bitrate, zoom, focus, torch and camera ride the start intent
 (`--ei`/`--ef`/`--es` in `serviceExtras()`); the service clamps to what the camera
 offers, and the socket stays pure H.264 — its client is ffmpeg, which can neither
 send a config frame nor tolerate a reply. Zoom, focus and torch are always sent — a
